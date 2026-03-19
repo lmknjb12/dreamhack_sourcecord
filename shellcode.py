@@ -26,7 +26,7 @@ def lilpa_kkawyai():
     f.close()
 
 if len(sys.argv) != 2:
-    print("Use: shellcode Filename or -h")
+    print("Use: python3 shellcode.py [Filename]")
     sys.exit()
 
 file_path = sys.argv[1]
