@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -u
+
+if [ $# -eq 0 ]; then
+    echo -e "\033[1;31m[!] Usage: makeshell <file.asm>\033[0m"
+    exit 1
+fi
+
+input="$1"
+# .asm 확장자가 붙어있든 없든 동일하게 처리
+if [[ "$input" == *.asm ]]; then
+    asm_file="$input"
+    name="${input%.asm}"
+else
+    name="$input"
+    asm_file="${input}.asm"
+fi
+
+if [ ! -f "$asm_file" ]; then
+    echo -e "\033[1;31m[!] Error: '$asm_file' not found.\033[0m"
+    exit 1
+fi
+
+# 1. DWARF 디버그 정보 포함 컴파일 및 링크
+nasm -f elf64 -g -F dwarf "$asm_file" -o "${name}.o" || exit 1
+ld "${name}.o" -o "${name}" || exit 1
+nasm -f bin "$asm_file" -o "${name}.bin" || exit 1
+
+# 2. Null byte 검사 및 pwndbg 스타일 리포트
+hex_stream=$(xxd -p "${name}.bin" | tr -d "\n")
+
+if echo "$hex_stream" | grep -qE '^00|^(..)+00'; then
+    echo -e "\n\033[1;31m[!] WARNING: Null bytes (\\x00) detected in shellcode!\033[0m"
+    echo -e "\033[1;30m────────────────────────────────────────────────────────────────────────\033[0m"
+
+    objdump -d -l -M intel "${name}.o" | python3 -c '
+import sys, os, re
+
+asm_path = os.path.abspath(sys.argv[1])
+try:
+    with open(asm_path, "r", encoding="utf-8") as f:
+        asm_lines = f.readlines()
+except Exception:
+    asm_lines = []
+
+current_line = None
+for raw in sys.stdin:
+    line = raw.rstrip()
+    # objdump -l 출력 형식 "경로:줄번호" 매칭 (절대/상대 경로 모두 대응)
+    m_line = re.match(r"^.+:(\d+)$", line)
+    if m_line:
+        current_line = int(m_line.group(1))
+        continue
+
+    m_inst = re.match(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s)+)\s*(.*)$", line)
+    if m_inst:
+        addr, bytes_str, _ = m_inst.groups()
+        byte_list = bytes_str.strip().split()
+        if "00" in byte_list:
+            colored_bytes = " ".join(
+                f"\033[1;31m{b}\033[0m" if b == "00" else f"\033[0;37m{b}\033[0m"
+                for b in byte_list
+            )
+            src_code = ""
+            if current_line and 1 <= current_line <= len(asm_lines):
+                src_code = asm_lines[current_line - 1].strip()
+
+            line_tag = f"\033[1;33mLine {current_line:<3}\033[0m" if current_line else "\033[1;33mLine ?  \033[0m"
+            print(f" {line_tag} \033[0;36m0x{addr:<4}\033[0m │ {colored_bytes:<38} │ \033[1;32m{src_code}\033[0m")
+' "$asm_file"
+
+    echo -e "\033[1;30m────────────────────────────────────────────────────────────────────────\033[0m\n"
+else
+    echo -e "\n\033[1;32m[+] Clean! No null bytes detected.\033[0m"
+fi
+
+# 3. 셸코드 바이트 길이 및 \x 형식 출력
+byte_len=$(( ${#hex_stream} / 2 ))
+echo -e "\033[1;34m[*] Shellcode (${byte_len} bytes):\033[0m"
+echo "$hex_stream" | sed 's/../\\x&/g'
