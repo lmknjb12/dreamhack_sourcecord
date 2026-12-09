@@ -1,0 +1,32 @@
+#!/usr/bin/python3
+import sys
+
+
+def to_le_qword_hex(chunk_bytes: bytes) -> str:
+    # 8바이트(64비트)로 맞춘 뒤 리틀 엔디안(역순) 16진수 문자열 반환
+    padded = chunk_bytes.ljust(8, b"\x00")
+    return "0x" + padded[::-1].hex()
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(f"Use: {sys.argv[0]} Text")
+        sys.exit(1)
+
+    data = sys.argv[1].encode("utf-8")
+
+    # 8바이트씩 끊어서 출력 (스택 push는 보통 역순으로 해야 하므로 참고용 안내 포함)
+    chunks = [data[i : i + 8] for i in range(0, len(data), 8)]
+
+    print(f"총 {len(data)} bytes -> 8-byte 블록 {len(chunks)}개\n")
+    for idx, chunk in enumerate(chunks):
+        print(f"[{idx}] {chunk!r:12} -> {to_le_qword_hex(chunk)}")
+
+    print("\n[스택 push 순서: 뒤에서부터 차례로 push]")
+    for idx in range(len(chunks) - 1, -1, -1):
+        chunk = chunks[idx]
+        print(f"push {to_le_qword_hex(chunk)}  ; {chunk!r}")
+
+
+if __name__ == "__main__":
+    main()
