@@ -2,10 +2,15 @@
 import sys
 
 
-def to_le_qword_hex(chunk_bytes: bytes) -> str:
-    # 8바이트(64비트)로 맞춘 뒤 리틀 엔디안(역순) 16진수 문자열 반환
-    padded = chunk_bytes.ljust(8, b"\x00")
-    return "0x" + padded[::-1].hex()
+def to_le_qword_no_null(chunk_bytes: bytes, pad_byte: int = 0xAA) -> tuple[str, int]:
+    """
+    8바이트 블록을 pad_byte(기본 0xaa)로 채운 뒤 리틀 엔디안 16진수 문자열 반환.
+    반환값: (hex_str, 패딩된 바이트 수)
+    """
+    pad_len = 8 - len(chunk_bytes)
+    padded = chunk_bytes + bytes([pad_byte]) * pad_len
+    le_hex = "0x" + padded[::-1].hex()
+    return le_hex, pad_len
 
 
 def main():
@@ -14,18 +19,29 @@ def main():
         sys.exit(1)
 
     data = sys.argv[1].encode("utf-8")
-
-    # 8바이트씩 끊어서 출력 (스택 push는 보통 역순으로 해야 하므로 참고용 안내 포함)
     chunks = [data[i : i + 8] for i in range(0, len(data), 8)]
 
-    print(f"총 {len(data)} bytes -> 8-byte 블록 {len(chunks)}개\n")
-    for idx, chunk in enumerate(chunks):
-        print(f"[{idx}] {chunk!r:12} -> {to_le_qword_hex(chunk)}")
-
-    print("\n[스택 push 순서: 뒤에서부터 차례로 push]")
+    print(f"; [*] nullbyte")
+    print(f"xor eax,eax")
+    print(f"push rax")
+    print(f"")
     for idx in range(len(chunks) - 1, -1, -1):
         chunk = chunks[idx]
-        print(f"push {to_le_qword_hex(chunk)}  ; {chunk!r}")
+        le_hex, pad_len = to_le_qword_no_null(chunk, pad_byte=0xAA)
+
+        print(f"; [{idx}] {chunk!r} (pad={pad_len} bytes of 0xaa)")
+        print(f"mov rax, {le_hex}")
+
+        # 마지막 블록(문자열 끝부분)에 0xaa 패딩이 생겼다면,
+        # shl로 0xaa 패딩 바이트를 왼쪽으로 밀어내어 하위/상위 0x00을 만드는 예시
+        if idx == len(chunks) - 1 and pad_len > 0:
+            shift_bits = pad_len * 8
+            print(f"shl rax, {shift_bits}")
+            print(f"shr rax, {shift_bits}")
+            print(f"push rax")
+        else:
+            print(f"push rax")
+        print("")
 
 
 if __name__ == "__main__":
