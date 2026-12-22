@@ -21,4 +21,5 @@ asm파일을 한줄의 shellcode형식으로 줍니다. 덤으로 nullbyte와 sc
 strip된 바이너리를 pwndbg에서 보다 간편하게 디버깅 할 수 있는 툴입니다.
 radare2, objcopy, readelf와 pip에선 r2_pipe를 사용해 strip된 바이너리에서 함수명을 뽑아 테이블로 만든뒤, pwndbg에서 info func할때 함수가 나오도록 합니다.
 *물론 정확하진 않습니다. entry를 직접보고 main을 찾는걸 추천하며, 함수 여러덩이가 붙어있을 수도 있습니다.
-./symtool -h
+
+./symtool init|list|apply-map|rename -h 로 확인하고 사용 바랍니다
