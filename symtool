@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Recover and manage function symbols in x86-64 ELF files."""
+import argparse
+from collections import defaultdict
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+class Error(Exception):
+    pass
+
+
+def run(*args):
+    p = subprocess.run([str(x) for x in args], capture_output=True, text=True,
+                       encoding='utf-8', errors='replace', env={**os.environ, 'LC_ALL': 'C'})
+    if p.returncode:
+        raise Error(f'{args[0]} 실패: {p.stderr.strip() or p.stdout.strip() or p.returncode}')
+    return p.stdout
+
+
+def number(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        return int(value, 16 if value.lower().startswith('0x') else 10)
+    raise ValueError(f'잘못된 정수: {value!r}')
+
+
+def elf(path):
+    hdr = run('readelf', '-hW', path)
+    if not all(re.search(pattern, hdr, re.M) for pattern in (
+        r'^\s*Class:\s+ELF64\s*$', r'^\s*Machine:\s+Advanced Micro Devices X86-64\s*$',
+        r'^\s*Type:\s+(?:EXEC|DYN)\b',
+    )):
+        raise Error('x86-64 ELF 실행 파일 또는 공유 객체만 지원합니다.')
+    entry = re.search(r'Entry point address:\s*(0x[0-9a-fA-F]+)', hdr)
+    sections = re.findall(r'^\s*\[\s*(\d+)\]\s+\.text\s+\S+\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b',
+                          run('readelf', '-SW', path), re.M)
+    if len(sections) != 1 or not entry:
+        raise Error('.text 또는 ELF 진입점을 읽을 수 없습니다.')
+    index, start, size = sections[0]
+    start, size = int(start, 16), int(size, 16)
+    if not size:
+        raise Error('.text가 비어 있습니다.')
+    return index, start, start + size, int(entry[1], 16)
+
+
+def symbols(path):
+    in_symtab = False
+    out = []
+    for line in run('readelf', '-sW', path).splitlines():
+        table = re.match(r"\s*Symbol table '([^']+)'", line)
+        if table:
+            in_symtab = table[1] == '.symtab'
+        fields = line.split(None, 7)
+        if in_symtab and len(fields) == 8 and re.fullmatch(r'\d+:', fields[0]):
+            out.append((int(fields[1], 16), fields[3], fields[6], fields[7]))
+    return out
+
+
+def functions(rows, layout):
+    idx, lo, hi, _ = layout
+    return {(addr, name) for addr, kind, section, name in rows
+            if kind == 'FUNC' and section == idx and lo <= addr < hi}
+
+
+def fde_starts(path, lo, hi):
+    in_eh = False
+    starts = set()
+    for line in run('readelf', '-wF', path).splitlines():
+        heading = re.match(r'^\s*Contents of the (\.[\w.]+) section:', line)
+        if heading:
+            in_eh = heading[1] == '.eh_frame'
+        if in_eh:
+            bounds = re.search(r'\bFDE\b.*\bpc=(?:0x)?([0-9a-fA-F]+)\.\.(?:0x)?([0-9a-fA-F]+)', line)
+            if bounds:
+                start, end = (int(x, 16) for x in bounds.groups())
+                if lo <= start < end <= hi:
+                    starts.add(start)
+    return starts
+
+
+def libc_slots(path):
+    slots = set()
+    for line in run('readelf', '-rW', path).splitlines():
+        fields = line.split()
+        if (len(fields) >= 5 and re.fullmatch(r'[0-9a-fA-F]+', fields[0])
+                and fields[2] in {'R_X86_64_GLOB_DAT', 'R_X86_64_JUMP_SLOT'}
+                and fields[4].split('@', 1)[0] == '__libc_start_main'):
+            slots.add(int(fields[0], 16))
+    return slots
+
+
+def instructions(pipe, address, count):
+    data = pipe.cmdj(f'pdj {count} @ {address:#x}')
+    return data if isinstance(data, list) else []
+
+
+def decoded(op):
+    return number(op['offset']), bytes.fromhex(op['bytes'])
+
+
+def rip_target(addr, raw):
+    return addr + len(raw) + int.from_bytes(raw[-4:], 'little', signed=True)
+
+
+def is_libc_call(pipe, addr, raw, slots):
+    if len(raw) == 6 and raw.startswith(b'\xff\x15'):
+        return rip_target(addr, raw) in slots
+    if len(raw) != 5 or raw[0] != 0xe8:
+        return False
+    target = rip_target(addr, raw)
+    for op in instructions(pipe, target, 3):
+        pos, code = decoded(op)
+        if pos != target:
+            return False
+        if code == bytes.fromhex('f30f1efa'):
+            target += len(code)
+            continue
+        return ((len(code) == 6 and code.startswith(b'\xff\x25'))
+                or (len(code) == 7 and code.startswith(b'\xf2\xff\x25'))) and rip_target(pos, code) in slots
+    return False
+
+
+def startup_main(pipe, entry, lo, hi, slots):
+    # Conservative recognition of the straight-line glibc x86-64 _start.
+    # Unknown instructions stop inference rather than silently preserving rdi.
+    preserved = {bytes.fromhex(x) for x in (
+        'f30f1efa', '31ed', '4531ed', '4989d1', '5e', '4889e2',
+        '4883e4f0', '50', '54', '4531c0', '31c9', '4d31c0', '4831c9', '90',
+    )}
+    candidate = None
+    next_addr = entry
+    if not slots or not lo <= entry < hi:
+        return None
+    for op in instructions(pipe, entry, 24):
+        addr, raw = decoded(op)
+        if not raw or addr != next_addr or addr + len(raw) > hi:
+            return None
+        next_addr += len(raw)
+        if raw in preserved:
+            continue
+        if len(raw) == 7 and raw.startswith(b'\x48\x8d\x3d'):
+            candidate = rip_target(addr, raw)
+        elif len(raw) == 7 and raw.startswith(b'\x48\xc7\xc7'):
+            candidate = int.from_bytes(raw[3:], 'little', signed=True)
+        elif len(raw) == 5 and raw[0] == 0xbf:
+            candidate = int.from_bytes(raw[1:], 'little')
+        elif len(raw) == 10 and raw.startswith(b'\x48\xbf'):
+            candidate = int.from_bytes(raw[2:], 'little')
+        else:
+            if (candidate is not None and lo <= candidate < hi
+                    and is_libc_call(pipe, addr, raw, slots)):
+                return candidate
+            return None
+    return None
+
+
+def analyze(path, layout, slots):
+    try:
+        import r2pipe
+    except ImportError as exc:
+        raise Error('r2pipe 미설치: python3 -m pip install r2pipe') from exc
+    _, lo, hi, entry = layout
+    pipe = None
+    try:
+        # Instruct radare2 not to load the user's startup script.
+        pipe = r2pipe.open(str(path), flags=['-N'])
+        pipe.cmd('aaa')
+        sections, rows = pipe.cmdj('iSj'), pipe.cmdj('aflj')
+        if not isinstance(sections, list) or not isinstance(rows, list):
+            raise Error('iSj 또는 aflj에서 JSON 목록을 받지 못했습니다.')
+        text = [s for s in sections if s.get('name') == '.text']
+        if len(text) != 1 or number(text[0]['vaddr']) != lo:
+            raise Error('radare2와 ELF의 .text 시작 주소가 일치하지 않습니다.')
+        r2_end = lo + number(text[0].get('vsize', text[0].get('size')))
+        recovered = defaultdict(set)
+        for row in rows:
+            value = row.get('offset', row.get('addr'))
+            if value is None:
+                continue
+            address = number(value)
+            if lo <= address < min(hi, r2_end):
+                recovered[address].add(str(row.get('name') or ''))
+        try:
+            main_addr = startup_main(pipe, entry, lo, hi, slots)
+        except (KeyError, TypeError, ValueError, IndexError):
+            main_addr = None
+        return recovered, main_addr
+    except Error:
+        raise
+    except Exception as exc:
+        raise Error(f'radare2 분석 실패: {exc}') from exc
+    finally:
+        if pipe is not None:
+            try:
+                pipe.quit()
+            except Exception:
+                pass
+
+
+def publish(source, target, options, expected, removed=(), inplace=False):
+    with tempfile.TemporaryDirectory(prefix='.symtool-', dir=target.parent) as directory:
+        stage = Path(directory) / 'output'
+        run('objcopy', *options, source, stage)
+        actual = functions(symbols(stage), elf(stage))
+        if not expected <= actual or (set(removed) - expected) & actual:
+            raise Error('출력 심볼 검증에 실패했습니다. 기존 파일은 변경하지 않았습니다.')
+        stage.chmod(stat.S_IMODE(source.stat().st_mode) & 0o777)
+        if inplace:
+            os.replace(stage, target)
+        else:
+            os.link(stage, target)
+
+
+def tip(path, new=False):
+    import shlex
+    name = shlex.quote(str(path))
+    if new:
+        print(f'새 세션: pwndbg {name}')
+    print(f'기존 세션: 실행 중인 대상을 종료한 뒤 file {name}')
+
+
+def init(args, source, layout):
+    _, lo, hi, _ = layout
+    target = args.output or args.binary.with_name(args.binary.name + '_sym')
+    target = target.parent.resolve() / target.name
+    if target.exists() or target.is_symlink():
+        raise Error(f'출력 경로가 이미 존재합니다: {target}')
+    rows = symbols(source)
+    existing = functions(rows, layout)
+    used = {row[3] for row in rows}
+    recovered, main_addr = analyze(source, layout, libc_slots(source))
+    r2_count = len(recovered)
+    fdes = fde_starts(source, lo, hi)
+    added_fde = len(fdes - recovered.keys())
+    for address in fdes:
+        recovered.setdefault(address, set())
+    if main_addr is not None:
+        # Startup evidence takes precedence over conflicting analyzer labels.
+        for address, names in recovered.items():
+            if address != main_addr:
+                names.discard('main')
+        recovered[main_addr].add('main')
+    if not recovered:
+        raise Error('.text에서 복구할 함수 시작 주소를 찾지 못했습니다.')
+
+    def preferred(address):
+        names = recovered[address]
+        for special in ('main', 'entry0'):
+            if special in names:
+                return special
+        return min(names - {''}, default=f'sub_{address:x}')
+
+    expected = set()
+    options = []
+    for address in sorted(recovered, key=lambda a: (preferred(a) not in {'main', 'entry0'}, a)):
+        base = re.sub(r'[^A-Za-z0-9_]', '_', preferred(address))
+        if base[0].isdigit():
+            base = '_' + base
+        if (address, base) in existing:
+            continue
+        if base in {'main', 'entry0'} and base in used:
+            raise Error(f'기존 {base!r} 심볼과 충돌합니다.')
+        name, suffix = base, 2
+        while name in used:
+            name = f'{base}_{suffix}'
+            suffix += 1
+        used.add(name)
+        expected.add((address, name))
+        options.extend(('--add-symbol', f'{name}=.text:{address-lo:#x},global,function'))
+    publish(source, target, options, expected)
+    print(f'r2 시작점 {r2_count}개, .eh_frame 보완 {added_fde}개, 새 심볼 {len(expected)}개')
+    if main_addr is not None:
+        print(f'main: {main_addr:#x} (__libc_start_main 호출에서 확인)')
+    else:
+        print('시작 코드로 main 주소를 확인하지 못했습니다. r2가 제안한 이름은 유지합니다.')
+    print(target)
+    tip(target, new=True)
+
+
+def map_rows(path):
+    with path.open(encoding='utf-8-sig') as stream:
+        for i, line in enumerate(stream, 1):
+            fields = line.split('#', 1)[0].split()
+            if not fields:
+                continue
+            if len(fields) != 2:
+                raise Error(f'{path}:{i}: 기존이름 또는 0x주소와 새이름이 필요합니다.')
+            yield fields[0], fields[1], f'{path}:{i}'
+
+
+def rename(source, layout, entries, allow_address):
+    rows = symbols(source)
+    funcs = functions(rows, layout)
+    by_name, by_addr = defaultdict(list), defaultdict(set)
+    for row in rows:
+        by_name[row[3]].append(row)
+    for addr, name in funcs:
+        by_addr[addr].add(name)
+    mapping = {}
+    for old, new, where in entries:
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', new):
+            raise Error(f'{where}: 유효하지 않은 새 이름: {new!r}')
+        if allow_address and re.fullmatch(r'0[xX][0-9a-fA-F]+', old):
+            names = by_addr[int(old, 16)]
+            if len(names) != 1:
+                raise Error(f'{where}: {old}의 단일 심볼을 찾지 못했습니다. 기존 이름으로 지정하세요.')
+            old = next(iter(names))
+        matches = by_name[old]
+        if '=' in old or len(matches) != 1 or (matches[0][0], old) not in funcs:
+            raise Error(f'{where}: {old!r}은(는) 변경 가능한 고유 .text 함수 심볼이 아닙니다.')
+        if old in mapping and mapping[old] != new:
+            raise Error(f'{where}: {old!r}에 서로 다른 이름이 지정됐습니다.')
+        mapping[old] = new
+    changes = {old: new for old, new in mapping.items() if old != new}
+    if not changes:
+        print('변경할 이름이 없습니다.')
+        return
+    if len(set(changes.values())) != len(changes):
+        raise Error('새 이름이 중복됩니다.')
+    options, expected, removed = [], set(), set()
+    for old, new in changes.items():
+        if by_name.get(new) and new not in changes:
+            raise Error(f'기존 심볼과 충돌합니다: {new!r}')
+        addr = by_name[old][0][0]
+        options.extend(('--redefine-sym', f'{old}={new}'))
+        expected.add((addr, new))
+        removed.add((addr, old))
+    publish(source, source, options, expected, removed, inplace=True)
+    print(f'함수 심볼 {len(changes)}개 변경: {source}')
+    tip(source)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    for command in ('init', 'rename', 'apply-map', 'list'):
+        p = sub.add_parser(command)
+        p.add_argument('binary', type=Path)
+        if command == 'init':
+            p.add_argument('-o', '--output', type=Path)
+        elif command == 'rename':
+            p.add_argument('old')
+            p.add_argument('new')
+        elif command == 'apply-map':
+            p.add_argument('mapping', type=Path)
+    args = parser.parse_args()
+    try:
+        required = ['readelf']
+        if args.command != 'list':
+            required.append('objcopy')
+        if args.command == 'init':
+            required.append('radare2')
+        missing = [tool for tool in required if shutil.which(tool) is None]
+        if missing:
+            raise Error('PATH에서 찾을 수 없습니다: ' + ', '.join(missing)
+                        + '. readelf/objcopy는 GNU binutils에 포함됩니다.')
+        source = args.binary.resolve(strict=True)
+        if not source.is_file():
+            raise Error(f'일반 파일이 아닙니다: {source}')
+        layout = elf(source)
+        if args.command == 'init':
+            init(args, source, layout)
+        elif args.command == 'rename':
+            rename(source, layout, [(args.old, args.new, 'rename')], False)
+        elif args.command == 'apply-map':
+            rename(source, layout, map_rows(args.mapping), True)
+        else:
+            funcs = functions(symbols(source), layout)
+            if not funcs:
+                print('.symtab에 .text 함수 심볼이 없습니다. 먼저 init을 실행하세요.')
+                return 0
+            print(f'{"ADDRESS":18}  {"TEXT OFFSET":12}  NAME')
+            for address, name in sorted(funcs):
+                print(f'0x{address:016x}  0x{address-layout[1]:08x}    {name}')
+        return 0
+    except (Error, OSError, ValueError) as exc:
+        print(f'오류: {exc}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())
